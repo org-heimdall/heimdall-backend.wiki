@@ -1,12 +1,11 @@
 ## 전체 과정
 
-3단계 LLM Pipeline (Argument Analyzer -> Fact Checker -> Debate Judge)
+- 3단계 LLM Pipeline (Argument Analyzer -> Fact Checker -> Debate Judge)
+- 각 단계는 하나의 BullMQ 큐로 순차/병렬 처리
 
 1. Argument Analyzer: 토론자의 주장, 근거 논증 구조를 방향 그래프로 표현
 2. Fact Checker: 제시한 근거의 사실 여부를 Google 검색으로 확인 (Search grounding)
 3. Debate Judge: 정보를 종합하여 최종 점수 부여
-
-## 실제 Output
 
 ## 설계 이유
 
@@ -18,9 +17,269 @@
 
 - 팩트 체크가 필요하지 않은 노드를 Fact Checker에게 넘기는 경우가 있음
 - Fact Checker (search grounding)에 높은 비용이 소모됨 (6턴 토론 1회 약 330원)
-- Fact Checker에서 출처 링크를 발견하지 못했다는 이유로 api 호출을 재시도함 (비용 낭비)
+- Fact Checker가 전체 파이프라인 소요 시간의 대부분을 차지함 (약 2분 41초 / 총 3분 31초)
+- Fact Checker에서 출처 링크를 발견하지 못했거나, 출처가 검색 결과와 일치하지 않다는 이유로 api 호출을 재시도함 (비용 낭비)
+
+## 실제 테스트 결과 (9/12)
+
+- 토론 주제: 만 16세 청소년에게 선거운동을 허용해야 하는가
+- 턴 수: 6턴 (SIDE_A 3턴, SIDE_B 3턴)
+
+### 1) Argument Analyzer 단계 (18:10:06 ~ 18:10:47, 약 41초)
+
+- 6개 턴에 대한 Argument Analyzer 작업이 2개씩 처리됨(턴#1, #2 동시 시작 → 턴#3, #4 → 턴#5, #6 순)
+- 재시도 없이 성공
+- 턴별 결과:
+
+| 턴 | 컴포넌트(노드) | 검증 대상(needsFactCheck) | 관계(간선) |
+|---|---|---|---|
+| #1 | 14 | 7 | 10 |
+| #2 | 9 | 4 | 5 |
+| #3 | 16 | 5 | 6 |
+| #4 | 8 | 1 | 6 |
+| #5 | 12 | 2 | 12 |
+| #6 | 10 | 1 | 21 |
+| 합계 | 69 | 20 | 60 |
+
+- 각 턴 분석 완료 시점에 `needsFactCheck=true`인 컴포넌트(주장 또는 근거로 이루어진 한 문장)마다 Fact Checker 작업이 즉시 큐에 등록되어(총 20건), Argument Analyzer가 아직 끝나지 않은 시점부터 Fact Checker가 겹쳐 실행되기 시작함(18:10:43부터).
+
+### 2) Fact Checker 단계 (18:10:43 ~ 18:13:24, 약 2분 41초)
+
+- 총 20건의 검증 대상 컴포넌트에 대해 Gemini(`gemini-3.8-flash` + Google Search grounding)로 사실 검증 수행.
+- 재시도 상한 3회
+- 실패 사유는 전부 `FactCheckerService.validateSources`(Source Validator)의 거부:
+  - `검색 근거(grounding)가 없어 출처를 신뢰할 수 없습니다` — LLM이 Google Search 툴을 호출하지 않고 답변한 경우.
+  - `출처가 검색 결과와 일치하지 않습니다: vertexaisearch.cloud.google.com, ...` — 응답에 담긴 출처 URL이 grounding 메타데이터의 도메인과 일치하지 않는 경우.
+- 결과: 20건 중 6건(30%) 성공, 14건(70%) 최종 실패(3회 모두 소진).
+
+| 턴 | 검증 대상 | 성공 | 최종 실패 |
+|---|---|---|---|
+| #1 | 7 | 2 | 5 |
+| #2 | 4 | 0 | 4 |
+| #3 | 5 | 2 | 3 |
+| #4 | 1 | 0 | 1 |
+| #5 | 2 | 2 | 0 |
+| #6 | 1 | 0 | 1 |
+| 합계 | 20 | 6 | 14 |
+
+### 3) Debate Judge 단계 (18:13:24 ~ 18:13:37, 약 13초)
+
+- Argument Analyzer 6건 전부 완료 + Fact Checker가 더 이상 `pending/processing`이 아닌 시점에 `tryStartJudge`가 조건 충족을 판단해 Debate Judge 작업 1건 생성.
+- 재시도 없이 성공
+- 승자: SIDE_A (총점 69 vs 57).
 
 
+
+### 1. Argument Analyzer 출력 결과
+
+각 턴의 발언에서 CLAIM/EVIDENCE/QUESTION/REBUTTAL 컴포넌트와 SUPPORT/ATTACK/QUESTION 관계를 추출. 예) 턴#1:
+
+```
+c1 CLAIM  정부는 시민에게 최대한의 정치 참여 기회를 보장할 의무가 있다.
+c2 CLAIM  선거운동 가능 연령을 16세로 하향하는 것이 정부의 정치 참여 보장 의무를 이행하는 방법이다.
+e1 EVIDENCE [검증] 16세는 중학교까지의 의무교육을 모두 이수한 나이이며 정당에 가입할 수 있는 상태이다.
+...
+c1 --SUPPORT--> c2
+e1 --SUPPORT--> c2
+c2 --SUPPORT--> c3
+```
+
+턴이 진행될수록 관계(간선) 밀도가 급증함: 상호 반박·질문이 누적되며 이전 턴 컴포넌트를 다시 참조하는 패턴이 뚜렷했음
+
+
+### 2. Fact Checker 출력 결과
+
+**성공 사례** (근거·출처 확보):
+
+| 턴 | 판정 | 검증 문장(요약) | 비고 |
+|---|---|---|---|
+| #1 | CONTRADICTED | "청소년 선거운동은 자원봉사로 진행되기도 한다." | 공직선거법 제60조 근거로 반박 |
+| #1 | SUPPORTED | "청소년은 정당 가입은 가능하나 선거운동은 불가." | 법령 근거 확보 |
+| #3 | PARTIALLY_SUPPORTED | "18세는 병역·납세·자립 의무가 있다." | 병역만 사실, 납세·자립은 부정확 |
+| #3 | NOT_VERIFIABLE | "학교는 정치교육이 부족하고 이야기를 달가워하지 않는다." | 주관적 평가라 검증 대상 아님(0건 출처, 정상 성공) |
+| #5 | CONTRADICTED | "18세는 법적 성년이다." | 민법상 성년은 만 19세 |
+| #5 | INSUFFICIENT_EVIDENCE | "청소년 정치 관심도 조사에서 가족·부모 영향 50% 초과." | 근거 자료 확인 불가(0건 출처, 정상 성공) |
+
+**최종 실패 사례**(14건, 재시도 3회 소진): 전부 아래 두 가지 원인 중 하나로 귀결.
+1. `검색 근거(grounding)가 없어 출처를 신뢰할 수 없습니다` — 12건. 모델이 googleSearch 툴을 아예 쓰지 않고 답한 경우.
+2. `출처가 검색 결과와 일치하지 않습니다: vertexaisearch.cloud.google.com, ...` — 2건(turn#1 `d11d4ecb`, turn#2 `8a520370`). 응답 출처 URL이 grounding 리다이렉트 도메인 그대로였던 경우.
+
+### 3. Debate Judge 출력 결과
+
+```
+winner=SIDE_A
+SIDE_A: 논증 72 / 상호작용 78 / 사실 55 → 총점 69
+SIDE_B: 논증 64 / 상호작용 68 / 사실 38 → 총점 57
+model=gpt-5.6-luna
+```
+
+- 총평: SIDE_A가 찬성 근거와 상대 반박을 더 적극적으로 연결했고, "정당 가입과 선거운동의 법적 불일치"라는 검증된 사실을 활용함. 다만 핵심 경험적 주장과 과잉금지원칙 적용 근거가 부족하고 일부 사실 주장(자원봉사 선거운동)은 CONTRADICTED와 배치됨. SIDE_B는 부작용 논거를 제시했으나 청소년 미성숙성 입증이 약하고, 18세 성년·의무 관련 사실 오류(CONTRADICTED/PARTIALLY_SUPPORTED)가 신뢰성을 낮춤
+- FACT_CHECK 성공률이 30%에 불과했음에도, 성공한 6건의 검증 결과가 실제로 최종 피드백 문구에 구체적으로 인용되어(SIDE_A의 자원봉사 주장 반박, SIDE_B의 성년 나이 오류 등) 사실 신뢰도 점수(55 vs 38)에 반영된 점이 확인됨
+
+전체 출력 결과:
+
+``` JSON
+{
+    "debate": {
+        "id": "17be7c39-120a-4649-848e-9b8aa5f3b2ee",
+        "communityId": "8b314141-e5f9-4a0f-8d6d-6a7b065e0279",
+        "topic": "선거운동 가능 연령을 16세로 하향하여야 하는가",
+        "sideASpeakerId": "9ca1f142-0495-45dc-9afa-1a6de2d8f1a4",
+        "sideBSpeakerId": "71854d94-e8d0-4e9d-a9cb-ba7028a9efa6",
+        "rebuttalQuestionRounds": 3,
+        "status": "COMPLETED",
+        "currentPhase": null,
+        "currentRound": null,
+        "currentTurnSide": null,
+        "currentTurnStartedAt": null,
+        "createdAt": "2026-09-12T09:00:12.024Z",
+        "startedAt": "2026-09-12T09:00:12.053Z",
+        "endedAt": "2026-09-12T09:00:12.053Z",
+        "judgingStartedAt": "2026-09-12T09:13:24.050Z",
+        "expiresAt": null
+    },
+    "viewerSide": "SIDE_A",
+    "judgmentResult": {
+        "id": "e7e69e05-52fa-4fac-8628-098a0c759bef",
+        "debateId": "17be7c39-120a-4649-848e-9b8aa5f3b2ee",
+        "winner": "SIDE_A",
+        "sideAArgumentationScore": 72,
+        "sideAInteractionScore": 78,
+        "sideAFactualReliabilityScore": 55,
+        "sideATotalScore": 69,
+        "sideBArgumentationScore": 64,
+        "sideBInteractionScore": 68,
+        "sideBFactualReliabilityScore": 38,
+        "sideBTotalScore": 57,
+        "overallReason": "SIDE_A는 논제의 찬성 근거와 상대 논거에 대한 질문·반박을 더 적극적으로 연결했으며, 정당 가입과 선거운동의 법적 불일치라는 검증된 사실도 활용했다. 다만 핵심 경험적 주장과 과잉금지원칙 적용의 근거가 부족하고 일부 사실 주장은 검증 결과와 배치된다. SIDE_B는 부작용 논거와 선거운동의 특성에 관한 반대 구조를 제시했지만, 청소년의 미성숙성을 입증하는 근거가 약하고 18세 성년 및 의무에 관한 사실 오류가 논증의 신뢰성을 낮춘다. 점수는 승패가 아니라 각 편의 논증, 상호작용, 사실 신뢰도를 별도로 평가한 것이다.",
+        "sideAFeedback": "선거운동 허용의 근거를 정치 참여 확대, 정당 가입과 선거운동의 불일치, 자기결정권, 과잉금지원칙으로 비교적 분명하게 구성했다. 특히 상대 측의 연령 기준, 학교 정치화, 부모 영향 논거를 직접 질문하고 반박한 점이 좋다. 다만 16세의 정치적 자기결정능력이 충분하다는 핵심 전제를 실증적으로 뒷받침하지 못했고, 정당 가입이 허용되면 선거운동도 허용되어야 한다는 주장은 두 제도의 차이를 충분히 논증하지 못했다. 과잉금지원칙 위반 주장도 네 요건을 구체적으로 적용하지 않아 결론에 비해 분석이 부족하다. 상호작용은 상대의 질문과 공격에 대체로 정면 대응했으며, 부모 영향과 학교 정치화 논거의 일반성과 비례성을 지적했다. 사실 검증상 16~17세의 정당 가입은 가능하지만 선거운동은 금지된다는 주장은 뒷받침되었다. 반면 청소년 선거운동이 자원봉사로 진행된다는 주장은 현행법상 18세 미만의 선거운동이 전면 금지된다는 검증 결과와 contradicted된다. 국가인권위원회 권고, 17세 학생 사건 등 주요 사실은 검증되지 않아 증거 기반은 제한적이다.",
+        "sideBFeedback": "청소년의 독립적 판단 가능성, 학교 내 이념 대립과 학습권 침해, 선거운동과 일반 정당 활동의 차이를 중심으로 반대 논리를 제시했다. 선거운동이 특정 후보자에 대한 설득 활동이라는 점과 학교에서 발생할 수 있는 부작용을 연결한 구조는 이해 가능하다. 그러나 부모의 영향이나 또래 집단성에서 곧바로 16세 전체의 선거운동 금지 필요성을 도출하여 일반화하는 문제가 있고, 제한적 허용·학교 밖 활동·규제 방식 등 덜 침해적인 대안을 충분히 검토하지 않았다. 찬성 측의 과잉금지원칙 질문에 대해 구체적으로 네 요건을 검토하지 않고 이후에 설명하겠다고 넘긴 점도 약점이다. 상호작용 측면에서는 정당 활동과 선거운동의 차이, 청소년의 성숙성 문제에 답했지만, 16세와 18세의 구체적 차이를 묻는 질문에는 법적 성년과 의무를 반복하는 데 그쳤고 일부 질문에는 직접적인 답변이 부족했다. 사실 검증상 18세가 법적 성년이라는 주장은 틀렸으며, 대한민국의 법적 성년은 만 19세이다. 18세의 병역·납세·자립 의무 주장은 병역 관련 부분만 일부 뒷받침되고 납세와 자립 의무는 부정확하다. 부모의 영향이 50%를 넘는다는 조사 수치는 검증 가능한 근거가 부족해 핵심 근거로 사용하기 어렵다.",
+        "judgedAt": "2026-09-12T09:13:37.662Z"
+    },
+    "factChecks": [
+        {
+            "id": "1ff27e8b-a020-4989-8c52-b111a6ad7ec4",
+            "componentId": "5cab71f3-817f-4b66-a43f-b1e7028a9cce",
+            "speakerId": "9ca1f142-0495-45dc-9afa-1a6de2d8f1a4",
+            "speakerSide": "SIDE_A",
+            "statement": "청소년 선거운동은 자원봉사로 진행되기도 한다.",
+            "status": "CONTRADICTED",
+            "reason": "현행 「공직선거법」 제60조 제1항 제2호에 따라 18세 미만의 사람은 선거운동을 할 수 없는 자로 규정되어 있어, 무보수 자원봉사 형태라 하더라도 선거운동 참여가 전면 금지되어 있습니다. 일반 유권자는 자원봉사자로 선거운동에 참여할 수 있으나 청소년(18세 미만)은 자원봉사자로서도 선거운동을 할 수 없으므로 사실과 다릅니다.",
+            "sources": [
+                {
+                    "title": "제60조(선거운동을 할 수 없는 자) - 공직선거법",
+                    "publisher": "국가법령정보센터",
+                    "url": "https://www.law.go.kr/법령/공직선거법/제60조"
+                },
+                {
+                    "title": "선거운동의 참여 및 제한 - 일반유권자의 선거운동 방법",
+                    "publisher": "찾기쉬운 생활법령정보",
+                    "url": "https://easylaw.go.kr/CSP/CnpClsMain.laf?csmSeq=664&ccfNo=3&cciNo=1&cnpClsNo=2"
+                },
+                {
+                    "title": "[지방선거 Q&A] 자원봉사자 선거운동 범위는",
+                    "publisher": "서울신문",
+                    "url": "https://www.seoul.co.kr/news/newsView.php?id=20100505006004"
+                }
+            ],
+            "checkedAt": "2026-09-12T09:11:09.747Z"
+        },
+        {
+            "id": "fb94b665-fec9-44e5-86e0-bbaa700fc8db",
+            "componentId": "3d641137-ed9e-4ee5-bb81-94665f009509",
+            "speakerId": "9ca1f142-0495-45dc-9afa-1a6de2d8f1a4",
+            "speakerSide": "SIDE_A",
+            "statement": "현재 청소년은 정당에 가입할 수 있지만, 소속 정당에 대한 지지 연설을 하거나 정당 후보의 당선을 돕는 선거운동을 할 수 없다.",
+            "status": "SUPPORTED",
+            "reason": "2022년 정당법 개정에 따라 만 16세 이상 국민은 정당에 가입할 수 있게 되었습니다. 반면 공직선거법 제60조 제1항 제2호는 18세 미만 미성년자의 선거운동을 원칙적으로 금지하고 있어, 16~17세 청소년 당원은 소속 정당이나 후보자를 위한 지지 연설 등 선거운동을 할 수 없습니다.",
+            "sources": [
+                {
+                    "title": "선거 연령 16세로… 김민전 의원, '공직선거법' 개정안 대표 발의",
+                    "publisher": "한국대학신문",
+                    "url": "https://news.unn.net/news/articleView.html?idxno=575024"
+                },
+                {
+                    "title": "제60조(선거운동을 할 수 없는 자)",
+                    "publisher": "국가법령정보센터",
+                    "url": "https://www.law.go.kr/법령/공직선거법/제60조"
+                }
+            ],
+            "checkedAt": "2026-09-12T09:11:23.596Z"
+        },
+        {
+            "id": "f739d29d-997c-4987-96f8-d7ee6181c642",
+            "componentId": "2e39a199-67df-4c40-9af7-a179293a8e2b",
+            "speakerId": "71854d94-e8d0-4e9d-a9cb-ba7028a9efa6",
+            "speakerSide": "SIDE_B",
+            "statement": "18세에 이른 사람에게는 병역의 의무, 납세의 의무, 자립의 의무가 있다.",
+            "status": "PARTIALLY_SUPPORTED",
+            "reason": "병역법 제8조에 따라 대한민국 남성은 18세부터 병역준비역에 편입되어 병역의무 대상이 되는 점은 사실입니다. 그러나 헌법상 납세의 의무는 특정 나이가 아닌 과세 요건에 따라 발생하며, 법률상 '자립의 의무'라는 법적 의무는 규정되어 있지 않고 민법상 성년 기준 또한 만 19세입니다.",
+            "sources": [
+                {
+                    "title": "병역법",
+                    "publisher": "국가법령정보센터",
+                    "url": "https://www.law.go.kr/LSW/flDownload.do?flSeq=24731169"
+                },
+                {
+                    "title": "성년의 날, 만 19세가 되는 아이는 뭘 할 수 있을까?",
+                    "publisher": "대한민국 정책브리핑",
+                    "url": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQF1joEPjHOr3rI6ngTzXg2ypzbgrvcfd9IGmz2zUbv1AuHroDQOlS-P0lZSGlccD2htctmJqc5ziaUZBlSz6zQuYSUkzVgOh6DGLFF6drruslDq_4GPpQue-AaWk653L5hpD2XzpsK_wjVttEpV8Xh0"
+                },
+                {
+                    "title": "성인 19세ㆍ결혼 18세부터?…들쭉날쭉 성년기준",
+                    "publisher": "연합뉴스TV",
+                    "url": "https://www.yonhapnewstv.co.kr/news/MYH20190520015600038"
+                }
+            ],
+            "checkedAt": "2026-09-12T09:11:41.161Z"
+        },
+        {
+            "id": "52fd1cb1-2a99-40bb-902f-a0e4b2972872",
+            "componentId": "bb75b191-f5ca-4416-b520-552fbeb16260",
+            "speakerId": "71854d94-e8d0-4e9d-a9cb-ba7028a9efa6",
+            "speakerSide": "SIDE_B",
+            "statement": "18세가 된다는 것은 법적으로 성년의 나이에 도달한다는 뜻이다.",
+            "status": "CONTRADICTED",
+            "reason": "대한민국 민법 제4조는 '사람은 19세로 성년에 이르게 된다'고 규정하고 있어, 법적인 성년 나이는 18세가 아닌 만 19세입니다. 공직선거법 개정에 따라 선거권 연령이 18세로 낮아졌으나 이는 선거 참여 연령일 뿐 법적 성년 기준 자체가 변경된 것은 아닙니다.",
+            "sources": [
+                {
+                    "title": "민법",
+                    "publisher": "국가법령정보센터",
+                    "url": "https://www.law.go.kr/법령/민법"
+                },
+                {
+                    "title": "대한민국 민법 제4조",
+                    "publisher": "위키백과",
+                    "url": "https://ko.wikipedia.org/wiki/대한민국_민법_제4조"
+                }
+            ],
+            "checkedAt": "2026-09-12T09:11:49.956Z"
+        },
+        {
+            "id": "1a582ddf-351a-417c-9660-673dee2a82e2",
+            "componentId": "325806a6-1d22-47f2-be97-715f382f85d1",
+            "speakerId": "71854d94-e8d0-4e9d-a9cb-ba7028a9efa6",
+            "speakerSide": "SIDE_B",
+            "statement": "2021년 서울특별시교육청 교육연구정보원의 조사에서 청소년의 정치 관심도에 가장 큰 영향을 준 사람이 가족 및 부모님이라고 응답한 비율이 50%를 넘었다.",
+            "status": "INSUFFICIENT_EVIDENCE",
+            "reason": "2021년 서울특별시교육청 교육연구정보원에서 청소년의 정치 관심도에 가장 큰 영향을 미친 대상을 조사하여 '가족 및 부모님'이라는 응답이 50%를 넘었다는 구체적인 연구 논문이나 조사 결과는 공개된 학술 자료 및 공공 데이터베이스에서 확인되지 않습니다. 이에 따라 발언에 제시된 수치와 출처의 사실 여부를 검증할 수 있는 근거 자료가 부족합니다.",
+            "sources": [],
+            "checkedAt": "2026-09-12T09:12:05.831Z"
+        },
+        {
+            "id": "fb805b2f-881a-4dc3-8c60-2bd5a2697ec1",
+            "componentId": "20370682-0bb6-47f2-9ec8-7dc46fa29c47",
+            "speakerId": "71854d94-e8d0-4e9d-a9cb-ba7028a9efa6",
+            "speakerSide": "SIDE_B",
+            "statement": "현재 학교는 충분한 정치교육을 실시하지 않고 정치에 관한 이야기를 달가워하지 않는다.",
+            "status": "NOT_VERIFIABLE",
+            "reason": "'충분한 정치교육'의 기준은 주관적 판단에 따라 달라질 수 있으며, '정치에 관한 이야기를 달가워하지 않는다'는 진술 또한 학교 현장의 분위기와 태도에 대한 화자의 주관적 인식 및 가치 평가에 해당하여 객관적인 사실 검증의 대상이 아닙니다.",
+            "sources": [],
+            "checkedAt": "2026-09-12T09:12:40.793Z"
+        }
+    ]
+}
+```
 
 
 ## 로그
