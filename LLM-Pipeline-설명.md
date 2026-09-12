@@ -25,7 +25,8 @@
 - 토론 주제: 만 16세 청소년에게 선거운동을 허용해야 하는가
 - 턴 수: 6턴 (SIDE_A 3턴, SIDE_B 3턴)
 
-### 1. Argument Analyzer 단계 (18:10:06 ~ 18:10:47, 약 41초)
+### 1. Argument Analyzer 단계 
+(18:10:06 ~ 18:10:47, 약 41초)
 
 - 6개 턴에 대한 Argument Analyzer 작업이 2개씩 처리됨(턴#1, #2 동시 시작 → 턴#3, #4 → 턴#5, #6 순)
 - 재시도 없이 성공
@@ -43,7 +44,8 @@
 
 - 각 턴 분석 완료 시점에 `needsFactCheck=true`인 컴포넌트(주장 또는 근거로 이루어진 한 문장)마다 Fact Checker 작업이 즉시 큐에 등록되어(총 20건), Argument Analyzer가 아직 끝나지 않은 시점부터 Fact Checker가 겹쳐 실행되기 시작함(18:10:43부터).
 
-### 2. Fact Checker 단계 (18:10:43 ~ 18:13:24, 약 2분 41초)
+### 2. Fact Checker 단계 
+(18:10:43 ~ 18:13:24, 약 2분 41초)
 
 - 총 20건의 검증 대상 컴포넌트에 대해 Gemini(`gemini-3.8-flash` + Google Search grounding)로 사실 검증 수행.
 - 재시도 상한 3회
@@ -62,7 +64,8 @@
 | #6 | 1 | 0 | 1 |
 | 합계 | 20 | 6 | 14 |
 
-### 3. Debate Judge 단계 (18:13:24 ~ 18:13:37, 약 13초)
+### 3. Debate Judge 단계 
+(18:13:24 ~ 18:13:37, 약 13초)
 
 - Argument Analyzer 6건 전부 완료 + Fact Checker가 더 이상 `pending/processing`이 아닌 시점에 `tryStartJudge`가 조건 충족을 판단해 Debate Judge 작업 1건 생성.
 - 재시도 없이 성공
