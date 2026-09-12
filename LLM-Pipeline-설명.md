@@ -18,6 +18,7 @@
 
 - 팩트 체크가 필요하지 않은 노드를 Fact Checker에게 넘기는 경우가 있음
 - Fact Checker (search grounding)에 높은 비용이 소모됨 (6턴 토론 1회 약 330원)
+- Fact Checker에서 출처 링크를 발견하지 못했다는 이유로 api 호출을 재시도함 (비용 낭비)
 
 
 
